@@ -332,7 +332,7 @@ if prompt := st.chat_input("Paste a Screener.in link, paste tweets, or ask a fol
                         )
 
                     response = client.models.generate_content(
-                        model="gemini-2.5-flash",
+                        model="gemini-3.8-flash",
                         contents=history_contents,
                         config=types.GenerateContentConfig(
                             system_instruction=SYSTEM_PROMPT,
