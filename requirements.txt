@@ -1,7 +1,10 @@
 streamlit
+google-genai
 yfinance
 pandas
 numpy
 requests
 beautifulsoup4
-google-genai
+smartapi-python
+pyotp
+websocket-client
