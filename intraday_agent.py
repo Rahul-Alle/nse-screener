@@ -5,14 +5,17 @@ from datetime import datetime
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
-# --- 1. Credentials (Store in Environment Variables or Streamlit Secrets) ---
-API_KEY = "AIzaSyDHZvgPzumHxjc87dWdGAWwffzHozCgbFc"
-CLIENT_CODE = "A222572"
-PIN = "5040"
-TOTP_SECRET = "J3LY7FXFYF5ZX3TPVE3GGUWUQY"
+# --- 1. Credentials (Store in Environment Variables or Streamlit Secrets)
+import os
 
-TG_BOT_TOKEN = "9115116710:AAEGB19pTDcMyR3cfBS1h_Z-4b_Cz2GzQBs"
-TG_CHAT_ID = "8178776439"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+API_KEY = os.environ.get("SMARTAPI_KEY", "")
+CLIENT_CODE = os.environ.get("ANGEL_CLIENT_ID", "")
+PIN = os.environ.get("ANGEL_PIN", "")
+TOTP_SECRET = os.environ.get("ANGEL_TOTP_SECRET", "")
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+
 
 # Watchlist: Symbol -> Angel One NSE Equity Token (from OpenAPIScripMaster.json)
 WATCHLIST = {
