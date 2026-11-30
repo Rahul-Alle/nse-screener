@@ -516,7 +516,8 @@ def tool_analyze_specific_or_tweeted_stocks(text_or_symbols: str) -> str:
     return json.dumps({"analyzed_stocks": records})
 
 
-FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash-lite"]
+FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+
 
 def generate_agent_reply(client, contents, system_instruction):
     last_error = None
