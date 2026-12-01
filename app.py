@@ -14,9 +14,9 @@ from datetime import datetime
 from google import genai
 from google.genai import types
 
-st.set_page_config(page_title="Pro Swing, News & Core Trading Agent", layout="wide")
-st.title("📈 Pro Swing, News & Core Trading Agent")
-st.caption("Dedicated Sections for Breakouts, News Reversals, Core-Safe Holds, Volume Shockers & AI Memory")
+st.set_page_config(page_title="AI Swing & Core Trading Agent", layout="wide")
+st.title("📈 AI Swing & Core Trading Agent")
+st.caption("Today's Session Scanner + Fundamental Safety + Live News + Auto-Tested Gemini Models")
 
 SCREENER_SOURCES = {
     "Top Volume Gainers (1W > 2x 1M Avg)": "https://www.screener.in/screens/612556/volume-gainers/",
@@ -25,12 +25,13 @@ SCREENER_SOURCES = {
     "Custom Screener.in URL": ""
 }
 
-CATALYST_KEYWORDS = {
-    "order", "contract", "win", "bagged", "approval", "usfda", "nod", "clearance",
-    "profit", "results", "q1", "q2", "q3", "q4", "surge", "rally", "breakout",
-    "target", "buy", "upgrade", "acquisition", "merger", "expansion", "capex",
-    "defence", "export", "dividend", "bonus", "qip", "fii", "bulk", "block"
-}
+CANDIDATE_GEMINI_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen"
+]
 
 # --- 1. Persistent SQLite Memory ---
 DB_PATH = "agent_memory.db"
@@ -101,29 +102,100 @@ def get_saved_links() -> list:
 
 init_db()
 
-# --- 2. Market Regime Health Check ---
-@st.cache_data(ttl=900)
+# --- 2. Live Model Tester (Eliminates 404 / Dead Model Errors) ---
+@st.cache_data(ttl=1800)
+def probe_working_models(api_key: str) -> tuple[list, dict]:
+    """Tests each candidate Gemini model 2 times and returns working model IDs + status log."""
+    if not api_key:
+        return [], {}
+    client = genai.Client(api_key=api_key)
+    working = []
+    status_log = {}
+
+    for model_id in CANDIDATE_GEMINI_MODELS:
+        ok = False
+        last_err = ""
+        for _ in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_id,
+                    contents="Reply with OK",
+                    config=types.GenerateContentConfig(max_output_tokens=5, temperature=0.0)
+                )
+                if resp and resp.text:
+                    ok = True
+                    break
+            except Exception as e:
+                last_err = str(e)
+                if "404" in last_err or "NOT_FOUND" in last_err:
+                    break
+                time.sleep(1)
+        if ok:
+            working.append(model_id)
+            status_log[model_id] = "✅ Working"
+        else:
+            short_err = "404 Not Found" if ("404" in last_err or "NOT_FOUND" in last_err) else "Busy / Unavailable"
+            status_log[model_id] = f"❌ {short_err}"
+
+    return working, status_log
+
+
+# --- 3. Today-Aware Market Regime & Intraday-to-Daily Stitcher ---
+def _get_latest_session_series(ticker_str: str) -> pd.DataFrame:
+    """
+    Fetches 6 months of daily OHLCV and stitches today's 15-minute candles if the daily bar
+    has not rolled over to the newest trading session yet.
+    """
+    tkr = yf.Ticker(ticker_str)
+    daily = tkr.history(period="6mo", interval="1d", auto_adjust=True)
+    if daily.empty:
+        return daily
+
+    daily.index = pd.to_datetime(daily.index).tz_localize(None).normalize()
+    daily = daily[~daily.index.duplicated(keep="last")]
+
+    try:
+        intra = tkr.history(period="2d", interval="15m", auto_adjust=True)
+        if not intra.empty:
+            intra.index = pd.to_datetime(intra.index).tz_localize(None)
+            latest_intra_day = intra.index[-1].normalize()
+            if latest_intra_day > daily.index[-1]:
+                day_slice = intra[intra.index.normalize() == latest_intra_day]
+                new_row = pd.DataFrame({
+                    "Open": [float(day_slice["Open"].iloc[0])],
+                    "High": [float(day_slice["High"].max())],
+                    "Low": [float(day_slice["Low"].min())],
+                    "Close": [float(day_slice["Close"].iloc[-1])],
+                    "Volume": [float(day_slice["Volume"].sum())]
+                }, index=[latest_intra_day])
+                daily = pd.concat([daily, new_row])
+    except Exception:
+        pass
+
+    return daily
+
+
+@st.cache_data(ttl=120)
 def get_market_regime():
-    nifty = yf.download("^NSEI", period="6mo", interval="1d", progress=False, auto_adjust=True)
-    if isinstance(nifty.columns, pd.MultiIndex):
-        nifty.columns = nifty.columns.get_level_values(0)
-    close = nifty["Close"]
+    nifty = _get_latest_session_series("^NSEI")
+    close = nifty["Close"].dropna()
+    latest_market_date = close.index[-1].strftime("%Y-%m-%d")
     curr = float(close.iloc[-1])
     ema20 = float(close.ewm(span=20).mean().iloc[-1])
     sma50 = float(close.rolling(50).mean().iloc[-1])
     ret_1m = float((curr / close.iloc[-21] - 1) * 100)
 
     if curr > ema20 and curr > sma50:
-        status = "🟢 BULLISH (Nifty above 20 EMA & 50 SMA — Full Position Size)"
+        status = f"🟢 BULLISH (Nifty above 20 EMA & 50 SMA | Session: {latest_market_date})"
     elif curr > sma50:
-        status = "🟡 CAUTIOUS (Nifty above 50 SMA but below 20 EMA — Be Selective)"
+        status = f"🟡 CAUTIOUS (Nifty above 50 SMA, below 20 EMA | Session: {latest_market_date})"
     else:
-        status = "🔴 BEARISH (Nifty below 50 SMA — Half Size & Strict Stop-Loss)"
-    return status, ret_1m
+        status = f"🔴 BEARISH (Nifty below 50 SMA | Session: {latest_market_date})"
+    return status, ret_1m, latest_market_date
 
 
-# --- 3. Live News & Fundamental Quick-Check ---
-@st.cache_data(ttl=900)
+# --- 4. Live News & Fundamental Quick-Check ---
+@st.cache_data(ttl=300)
 def fetch_stock_news(symbol_or_name: str, max_items: int = 3) -> list:
     query = urllib.parse.quote(f"{symbol_or_name} share price NSE stock news")
     rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -149,20 +221,6 @@ def fetch_stock_news(symbol_or_name: str, max_items: int = 3) -> list:
     return articles
 
 
-def score_news_catalyst(articles: list) -> tuple[int, str]:
-    if not articles:
-        return 0, "Technical / Volume Move"
-    hits = []
-    for a in articles:
-        words = set(re.findall(r"[a-z0-9]+", a["title"].lower()))
-        matched = words.intersection(CATALYST_KEYWORDS)
-        hits.extend(matched)
-    unique_hits = list(dict.fromkeys(hits))
-    if unique_hits:
-        return min(len(unique_hits) * 10, 30), f"Hot News ({', '.join(unique_hits[:3])})"
-    return 5, "In News"
-
-
 @st.cache_data(ttl=3600)
 def check_fundamental_safety(yf_symbol: str) -> str:
     try:
@@ -184,8 +242,8 @@ def check_fundamental_safety(yf_symbol: str) -> str:
         return "⚡ SWING-ONLY"
 
 
-# --- 4. NSE & Screener Data Fetchers ---
-@st.cache_data(ttl=600)
+# --- 5. NSE & Screener Data Fetchers ---
+@st.cache_data(ttl=120)
 def fetch_nse_live_movers() -> list:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -220,10 +278,10 @@ def fetch_nse_live_movers() -> list:
             if s not in symbols:
                 symbols.append(s)
 
-    return symbols[:130]
+    return symbols[:100]
 
 
-@st.cache_data(ttl=1200)
+@st.cache_data(ttl=300)
 def fetch_symbols_from_screener(base_url: str, pages: int = 3) -> list:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     clean_base = base_url.split("?")[0].rstrip("/") + "/"
@@ -253,7 +311,7 @@ def fetch_symbols_from_screener(base_url: str, pages: int = 3) -> list:
     return symbols
 
 
-# --- 5. Analysis Engine ---
+# --- 6. Technical Engine With Today-Stitching Fallback ---
 def compute_rsi(series: pd.Series, period: int = 14) -> float:
     delta = series.diff()
     gain = delta.where(delta > 0, 0.0).rolling(period).mean()
@@ -263,14 +321,44 @@ def compute_rsi(series: pd.Series, period: int = 14) -> float:
     return float(rsi.iloc[-1]) if not pd.isna(rsi.iloc[-1]) else 50.0
 
 
-@st.cache_data(ttl=600)
+def _download_with_today_fallback(symbols: list, latest_market_date: str, chunk_size: int = 40) -> dict:
+    """Downloads daily bars in chunks and stitches today's 15m session bar if daily bar lags."""
+    data_map = {}
+    for i in range(0, len(symbols), chunk_size):
+        chunk = symbols[i:i + chunk_size]
+        try:
+            raw = yf.download(
+                chunk, period="6mo", interval="1d",
+                group_by="ticker", progress=False, auto_adjust=True, threads=False
+            )
+            for sym in chunk:
+                df = raw.dropna() if len(chunk) == 1 else (
+                    raw[sym].dropna() if sym in raw.columns.get_level_values(0) else pd.DataFrame()
+                )
+                if df.empty:
+                    continue
+                df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+                df = df[~df.index.duplicated(keep="last")]
+
+                # If daily bar hasn't updated to today's session yet, stitch today's 15m data
+                if df.index[-1].strftime("%Y-%m-%d") < latest_market_date:
+                    stitched = _get_latest_session_series(sym)
+                    if not stitched.empty:
+                        df = stitched
+
+                data_map[sym] = df
+        except Exception:
+            continue
+    return data_map
+
+
+@st.cache_data(ttl=120)
 def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
                    min_atr_pct: float, min_vol_ratio: float,
-                   max_rsi: float = 80.0, min_close_pos: float = 0.50,
+                   max_rsi: float = 78.0, min_close_pos: float = 0.55,
                    risk_per_trade_inr: float = 1000.0,
                    sort_mode: str = "Hybrid Swing Score",
-                   require_uptrend: bool = True,
-                   allow_news_reversal_override: bool = True) -> pd.DataFrame:
+                   require_uptrend: bool = True) -> pd.DataFrame:
     if not symbol_list:
         return pd.DataFrame()
 
@@ -287,14 +375,18 @@ def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
             formatted.append(f"{clean}.NS")
     formatted = list(dict.fromkeys(formatted))
 
-    _, nifty_1m_ret = get_market_regime()
-    raw = yf.download(formatted, period="1y", interval="1d", group_by="ticker", progress=False, auto_adjust=True)
+    _, nifty_1m_ret, latest_market_date = get_market_regime()
+    data_map = _download_with_today_fallback(formatted, latest_market_date, chunk_size=40)
     results = []
 
     for sym in formatted:
         try:
-            df = raw[sym].dropna() if len(formatted) > 1 else raw.dropna()
-            if len(df) < 60:
+            df = data_map.get(sym)
+            if df is None or len(df) < 55:
+                continue
+
+            bar_date = df.index[-1].strftime("%Y-%m-%d")
+            if bar_date != latest_market_date:
                 continue
 
             close, high, low, vol = df["Close"], df["High"], df["Low"], df["Volume"]
@@ -307,33 +399,19 @@ def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
                 continue
 
             sma_50 = float(close.rolling(50).mean().iloc[-1])
-            is_uptrend = curr_price >= sma_50
-
-            avg_vol_20 = float(vol.iloc[-21:-1].mean())
-            curr_vol = float(vol.iloc[-1])
-            vol_spike = curr_vol / avg_vol_20 if avg_vol_20 > 0 else 0
-
-            day_change_pct = ((curr_price - prev_close) / prev_close) * 100
-            day_range = day_high - day_low
-            close_pos = ((curr_price - day_low) / day_range) if day_range > 0 else 0.5
-
-            is_reversal_override = (
-                not is_uptrend
-                and allow_news_reversal_override
-                and day_change_pct >= 4.0
-                and vol_spike >= 1.5
-                and close_pos >= 0.60
-            )
-
-            if require_uptrend and not is_uptrend and not is_reversal_override:
+            if require_uptrend and curr_price < sma_50:
                 continue
 
             rsi_14 = compute_rsi(close, 14)
             if rsi_14 > max_rsi:
                 continue
 
+            day_range = day_high - day_low
+            close_pos = ((curr_price - day_low) / day_range) if day_range > 0 else 0.5
             if close_pos < min_close_pos:
                 continue
+
+            day_change_pct = ((curr_price - prev_close) / prev_close) * 100
 
             tr = pd.concat([
                 high - low,
@@ -346,18 +424,16 @@ def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
             if atr_pct < min_atr_pct:
                 continue
 
+            avg_vol_20 = float(vol.iloc[-21:-1].mean())
+            curr_vol = float(vol.iloc[-1])
+            vol_spike = curr_vol / avg_vol_20 if avg_vol_20 > 0 else 0
+
             if vol_spike < min_vol_ratio:
                 continue
 
             atr_5_prev = float(tr.iloc[-6:-1].mean())
-            is_coiled_breakout = (atr_5_prev < atr_14 * 0.85) and (vol_spike >= 2.0) and (day_change_pct >= 3.0)
-
-            if is_reversal_override:
-                setup_type = "🔥 NEWS-REVERSAL"
-            elif is_coiled_breakout:
-                setup_type = "💥 COILED BREAKOUT"
-            else:
-                setup_type = "🚀 UPTREND MOMENTUM"
+            is_coiled_breakout = (atr_5_prev < atr_14 * 0.85) and (vol_spike >= 2.0) and (day_change_pct >= 2.5)
+            setup_type = "💥 COILED BREAKOUT" if is_coiled_breakout else "🚀 UPTREND MOMENTUM"
 
             stock_1m_ret = (curr_price / float(close.iloc[-21]) - 1) * 100
             rs_vs_nifty = stock_1m_ret - nifty_1m_ret
@@ -367,29 +443,29 @@ def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
             target_price = round(curr_price + (risk_per_share * 2.0), 2)
             qty_to_buy = max(1, int(risk_per_trade_inr // risk_per_share))
 
-            base_score = round(
-                (day_change_pct * 7)
+            score = round(
+                (atr_pct * 20)
                 + (vol_spike * 25)
-                + (atr_pct * 15)
-                + (rs_vs_nifty * 1.2)
-                + (close_pos * 15)
-                + (15 if is_coiled_breakout else 0),
+                + (rs_vs_nifty * 1.5)
+                + (close_pos * 15),
                 1
             )
 
             results.append({
                 "yf_sym": sym,
                 "Symbol": sym.replace(".NS", "").replace(".BO", ""),
+                "Bar Date": bar_date,
                 "Setup Type": setup_type,
                 "Price (₹)": round(curr_price, 2),
                 "1D Gain (%)": round(day_change_pct, 2),
                 "Vol Spike (x)": round(vol_spike, 2),
+                "Avg Move/Day (%)": round(atr_pct, 2),
                 "RSI (14)": round(rsi_14, 1),
                 "Close Strength": f"{int(close_pos * 100)}%",
                 "Stop Loss (₹)": stop_loss,
                 "3-5D Target (₹)": target_price,
                 "Qty (₹" + str(int(risk_per_trade_inr)) + " Risk)": qty_to_buy,
-                "Score": base_score
+                "Score": score
             })
         except Exception:
             continue
@@ -399,59 +475,42 @@ def analyze_stocks(symbol_list: list, min_price: float, max_price: float,
         return df_out
 
     sort_col_map = {
+        "Hybrid Swing Score": "Score",
         "Top Gainers by Price (%)": "1D Gain (%)",
-        "Top Gainers by Volume (x)": "Vol Spike (x)",
-        "Hybrid Swing Score": "Score"
+        "Top Gainers by Volume (x)": "Vol Spike (x)"
     }
     sort_col = sort_col_map.get(sort_mode, "Score")
     df_out = df_out.sort_values(by=sort_col, ascending=False).reset_index(drop=True)
 
-    # Enrich top 15 stocks so every category tab gets Fundamental Safety & News Catalyst tags
     hold_tags = []
-    catalyst_labels = []
-    boosted_scores = []
-
     for idx, row in df_out.iterrows():
         if idx < 15:
             hold_tags.append(check_fundamental_safety(row["yf_sym"]))
-            news_items = fetch_stock_news(row["Symbol"], max_items=3)
-            cat_pts, cat_label = score_news_catalyst(news_items)
-            catalyst_labels.append(cat_label)
-            boosted_scores.append(round(row["Score"] + cat_pts, 1))
         else:
             hold_tags.append("—")
-            catalyst_labels.append("—")
-            boosted_scores.append(row["Score"])
 
-    df_out["Score"] = boosted_scores
     df_out.insert(1, "Hold Type", hold_tags)
-    df_out.insert(3, "Catalyst", catalyst_labels)
-
-    if sort_mode == "Hybrid Swing Score":
-        df_out = df_out.sort_values(by="Score", ascending=False).reset_index(drop=True)
-
     return df_out.drop(columns=["yf_sym"])
 
 
-def render_section_with_news(sub_df: pd.DataFrame, empty_msg: str, section_key: str):
-    """Renders a clean dataframe and clickable live news expanders for the top stocks in that section."""
+def render_section_with_news(sub_df: pd.DataFrame, empty_msg: str):
     if sub_df.empty:
         st.info(empty_msg)
         return
     st.dataframe(sub_df, use_container_width=True, hide_index=True)
-    st.markdown("**📰 Live News Catalysts & Sources (Top Picks in This Section):**")
+    st.markdown("**📰 Live News Headlines & Sources (Top Picks in This Section):**")
     for _, row in sub_df.head(4).iterrows():
         sym = row["Symbol"]
         with st.expander(f"**{sym}** — ₹{row['Price (₹)']} ({row['1D Gain (%)']:+}% | {row['Vol Spike (x)']}x Vol | {row['Hold Type']})", expanded=False):
             news_list = fetch_stock_news(sym, max_items=3)
             if not news_list:
-                st.caption("No breaking headlines found today — technical/volume move.")
+                st.caption("No breaking headlines found today — pure technical/volume move.")
             else:
                 for n in news_list:
                     st.markdown(f"- [{n['title']}]({n['url']}) — *{n['source']} ({n['date']})*")
 
 
-# --- 6. Gemini Agent Tools ---
+# --- 7. Gemini Agent Tools & Verified Model Fallback ---
 STOPWORDS = {
     "THE", "AND", "FOR", "WITH", "THIS", "THAT", "FROM", "HAVE", "WILL", "WHAT",
     "BUY", "SELL", "HOLD", "LONG", "SHORT", "TARGET", "STOP", "LOSS", "HIGH",
@@ -468,11 +527,7 @@ STOPWORDS = {
 def tool_get_top_gainers_and_news(sort_by: str = "price", min_price: float = 20.0, max_price: float = 25000.0) -> str:
     symbols = fetch_nse_live_movers()
     mode = "Top Gainers by Volume (x)" if "vol" in sort_by.lower() else "Top Gainers by Price (%)"
-    df = analyze_stocks(
-        symbols, min_price, max_price, min_atr_pct=1.0, min_vol_ratio=0.8,
-        max_rsi=82.0, min_close_pos=0.45, sort_mode=mode,
-        require_uptrend=True, allow_news_reversal_override=True
-    )
+    df = analyze_stocks(symbols, min_price, max_price, min_atr_pct=1.0, min_vol_ratio=0.8, max_rsi=80.0, min_close_pos=0.45, sort_mode=mode, require_uptrend=True)
     if df.empty:
         return json.dumps({"error": "No gainers matched the criteria."})
     top_rows = df.head(8).to_dict(orient="records")
@@ -485,10 +540,7 @@ def tool_scan_screener_url(url: str = "", min_price: float = 20.0, max_price: fl
     target_url = url.strip() if url and url.strip() else SCREENER_SOURCES["Top Volume Gainers (1W > 2x 1M Avg)"]
     save_screener_link(target_url)
     symbols = fetch_symbols_from_screener(target_url, pages=3)
-    df = analyze_stocks(
-        symbols, min_price, max_price, min_atr_pct=1.2, min_vol_ratio=0.8,
-        sort_mode="Hybrid Swing Score", require_uptrend=True, allow_news_reversal_override=True
-    )
+    df = analyze_stocks(symbols, min_price, max_price, min_atr_pct=1.2, min_vol_ratio=0.8, sort_mode="Hybrid Swing Score", require_uptrend=True)
     if df.empty:
         return json.dumps({"error": "No qualifying setups found on that Screener link."})
     top_rows = df.head(8).to_dict(orient="records")
@@ -505,22 +557,17 @@ def tool_analyze_specific_or_tweeted_stocks(text_or_symbols: str) -> str:
         if t not in STOPWORDS and t not in candidates:
             candidates.append(t)
 
-    df = analyze_stocks(
-        candidates, min_price=1.0, max_price=100000.0,
-        min_atr_pct=0.1, min_vol_ratio=0.1, max_rsi=100.0,
-        min_close_pos=0.0, require_uptrend=False, allow_news_reversal_override=True
-    )
+    df = analyze_stocks(candidates, min_price=1.0, max_price=100000.0, min_atr_pct=0.1, min_vol_ratio=0.1, max_rsi=100.0, min_close_pos=0.0, require_uptrend=False)
     records = df.to_dict(orient="records") if not df.empty else []
     for row in records[:5]:
         row["latest_news"] = fetch_stock_news(row["Symbol"], max_items=3)
     return json.dumps({"analyzed_stocks": records})
 
 
-FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash-lite"]
-
-def generate_agent_reply(client, contents, system_instruction):
+def generate_agent_reply(client, contents, system_instruction, working_models: list):
+    models_to_try = working_models if working_models else CANDIDATE_GEMINI_MODELS
     last_error = None
-    for model_name in FALLBACK_MODELS:
+    for model_name in models_to_try:
         for _ in range(2):
             try:
                 return client.models.generate_content(
@@ -538,21 +585,38 @@ def generate_agent_reply(client, contents, system_instruction):
                 )
             except Exception as e:
                 last_error = e
-                if any(code in str(e) for code in ["503", "UNAVAILABLE", "429"]):
+                err_str = str(e)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                if any(code in err_str for code in ["503", "UNAVAILABLE", "429"]):
                     time.sleep(2)
                     continue
                 raise e
     raise last_error
 
 
-# --- 7. Market Regime Banner & Sidebar ---
-regime_banner, _ = get_market_regime()
+# --- 8. Market Regime Banner & Sidebar ---
+regime_banner, _, latest_bar_date = get_market_regime()
 st.info(f"**Market Regime:** {regime_banner}")
 
 with st.sidebar:
-    st.header("🔑 Settings & Saved Links")
+    st.header("🔑 API Key & Model Health")
     default_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
     gemini_key = st.text_input("Gemini API Key", value=default_key, type="password")
+
+    working_models = []
+    if gemini_key:
+        working_models, model_statuses = probe_working_models(gemini_key)
+        with st.expander("🧪 Gemini Model Status", expanded=True):
+            for m_id, m_stat in model_statuses.items():
+                st.caption(f"`{m_id}`: {m_stat}")
+            if st.button("🔁 Re-Test Models", use_container_width=True):
+                probe_working_models.clear()
+                st.rerun()
+
+    if st.button("🔄 Force Refresh Today's Market Data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
     saved_urls = get_saved_links()
     if saved_urls:
@@ -566,8 +630,8 @@ with st.sidebar:
         st.rerun()
 
 
-# --- 8. Main UI: Two Top Tabs ---
-tab_scan, tab_chat = st.tabs(["⚡ One-Click Scanner (5 Sections)", "🤖 AI Chat Agent (With Memory)"])
+# --- 9. Main UI: Two Top Tabs ---
+tab_scan, tab_chat = st.tabs(["⚡ One-Click Scanner", "🤖 AI Chat Agent (With Memory)"])
 
 with tab_scan:
     col1, col2 = st.columns(2)
@@ -586,7 +650,7 @@ with tab_scan:
     if scan_source == "Custom Screener.in URL":
         custom_url = st.text_input("Paste Public Screener.in URL", placeholder="https://www.screener.in/screens/...")
 
-    with st.expander("⚙️ Accuracy, News-Override, RSI & Risk Filters", expanded=False):
+    with st.expander("⚙️ Accuracy, RSI & Risk Filters", expanded=False):
         c1, c2, c3 = st.columns(3)
         with c1:
             p_min = st.number_input("Min Price (₹)", 10, 50000, 50, 10)
@@ -595,18 +659,19 @@ with tab_scan:
         with c3:
             risk_inr = st.number_input("Max Risk / Trade (₹)", 200, 50000, 1000, 100)
 
-        min_atr = st.slider("Min Avg Daily Move / ATR (%)", 0.5, 6.0, 1.2, 0.2)
-        min_vol = st.slider("Min Volume Spike (x 20-day Avg)", 0.5, 5.0, 1.0, 0.1)
-        max_rsi = st.slider("Max 14-Day RSI (Avoid Overbought Exhaustion)", 60, 95, 78, 2)
-        min_close_pos = st.slider("Min Candle Close Strength (% of Day's Range)", 0, 90, 55, 5) / 100.0
+        min_atr = st.slider("Min Avg Daily Move / ATR (%)", 0.5, 6.0, 1.5, 0.2)
+        min_vol = st.slider("Min Volume Spike (x 20-day Avg)", 0.5, 5.0, 1.2, 0.1)
+        max_rsi = st.slider("Max 14-Day RSI (Avoid Overbought Exhaustion)", 60, 95, 76, 2)
+        min_close_pos = st.slider("Min Candle Close Strength (% of Day's Range)", 0, 90, 60, 5) / 100.0
         req_uptrend = st.checkbox("Require Uptrend (Price > 50 SMA)", value=True)
-        allow_news_override = st.checkbox(
-            "🔥 Allow News/Volume Reversal Override (Catches 4%+ High-Volume Bounces Below 50 SMA)",
-            value=True
-        )
 
     if st.button("🚀 Run Full Market Scan Now", use_container_width=True, type="primary"):
-        with st.spinner("Scanning breakouts, news reversals, core-safe stocks & headlines..."):
+        get_market_regime.clear()
+        fetch_nse_live_movers.clear()
+        analyze_stocks.clear()
+        _, _, latest_bar_date = get_market_regime()
+
+        with st.spinner(f"Fetching today's session data ({latest_bar_date}), volume spikes & fundamentals..."):
             if scan_source == "Live NSE + Screener Top Movers":
                 raw_syms = fetch_nse_live_movers()
             elif scan_source == "Custom Screener.in URL":
@@ -618,60 +683,57 @@ with tab_scan:
                 raw_syms, p_min, p_max, min_atr, min_vol,
                 max_rsi=max_rsi, min_close_pos=min_close_pos,
                 risk_per_trade_inr=risk_inr, sort_mode=rank_by,
-                require_uptrend=req_uptrend,
-                allow_news_reversal_override=allow_news_override
+                require_uptrend=req_uptrend
             )
             st.session_state.latest_scan_df = df_results
 
             if not df_results.empty:
                 top_5_summary = df_results.head(5).to_markdown(index=False)
-                save_message("assistant", f"**Latest Scan ({rank_by}):**\n\n{top_5_summary}")
+                save_message("assistant", f"**Latest Scan ({latest_bar_date} | {rank_by}):**\n\n{top_5_summary}")
                 st.session_state.messages = load_messages()
 
-    # Display 5 Dedicated Sections whenever scan results exist
     if "latest_scan_df" in st.session_state:
         df_all = st.session_state.latest_scan_df
         if df_all.empty:
-            st.warning("No stocks passed all filters today. Try lowering Min Volume Spike or Min Close Strength.")
+            st.warning(f"No stocks matched for {latest_bar_date}. Try lowering Min Volume Spike or Min Close Strength.")
         else:
             df_coiled = df_all[df_all["Setup Type"] == "💥 COILED BREAKOUT"].reset_index(drop=True)
-            df_reversal = df_all[df_all["Setup Type"] == "🔥 NEWS-REVERSAL"].reset_index(drop=True)
             df_core = df_all[df_all["Hold Type"] == "✅ CORE-SAFE"].reset_index(drop=True)
             df_vol = df_all.sort_values(by="Vol Spike (x)", ascending=False).reset_index(drop=True)
+            df_price = df_all.sort_values(by="1D Gain (%)", ascending=False).reset_index(drop=True)
 
             st.success(
-                f"Total Setups: **{len(df_all)}** | "
+                f"Session Date: **{latest_bar_date}** | Total Setups: **{len(df_all)}** | "
                 f"💥 Breakouts: **{len(df_coiled)}** | "
-                f"🔥 News Reversals: **{len(df_reversal)}** | "
                 f"✅ Core-Safe: **{len(df_core)}**"
             )
 
-            sec_all, sec_brk, sec_rev, sec_core, sec_vol = st.tabs([
+            sec_all, sec_brk, sec_core, sec_vol, sec_price = st.tabs([
                 f"🏆 All ({len(df_all)})",
                 f"💥 Breakouts ({len(df_coiled)})",
-                f"🔥 News Reversals ({len(df_reversal)})",
                 f"✅ Core-Safe ({len(df_core)})",
-                f"📊 Top Volume ({len(df_vol)})"
+                f"📊 Top Volume ({len(df_vol)})",
+                f"📈 Top Price Gain ({len(df_price)})"
             ])
 
             with sec_all:
-                render_section_with_news(df_all, "No setups found.", "all")
+                render_section_with_news(df_all, "No setups found.")
 
             with sec_brk:
-                st.caption("Tight-range consolidations breaking out on 2x+ volume (like PARAS).")
-                render_section_with_news(df_coiled, "No coiled breakouts triggered today.", "brk")
-
-            with sec_rev:
-                st.caption("Stocks bouncing 4%+ on 1.5x+ volume from below 50 SMA with news catalysts (like SUVEN & SCHNEIDER).")
-                render_section_with_news(df_reversal, "No news-driven reversals triggered today.", "rev")
+                st.caption("Tight-range consolidations breaking out on 2x+ volume.")
+                render_section_with_news(df_coiled, "No coiled breakouts triggered.")
 
             with sec_core:
-                st.caption("Fundamentally strong companies (ROE ≥ 12%, growth, low debt) safe to hold long-term if a 3–5 day swing stalls.")
-                render_section_with_news(df_core, "No CORE-SAFE stocks matched today's technical filters.", "core")
+                st.caption("Fundamentally strong companies (ROE ≥ 12%, growth, low debt) safe to hold long-term.")
+                render_section_with_news(df_core, "No CORE-SAFE stocks matched today's technical filters.")
 
             with sec_vol:
                 st.caption("Ranked strictly by highest abnormal volume surge vs 20-day average.")
-                render_section_with_news(df_vol, "No volume shockers found today.", "vol")
+                render_section_with_news(df_vol, "No volume shockers found.")
+
+            with sec_price:
+                st.caption("Ranked strictly by highest 1-day percentage price gain.")
+                render_section_with_news(df_price, "No price gainers found.")
 
 with tab_chat:
     if "messages" not in st.session_state:
@@ -681,7 +743,7 @@ with tab_chat:
         welcome = (
             "Hi! Ask me anything or follow up on your One-Click Scan:\n"
             "- *'List top gainers today by volume and tell me the news reason'*\n"
-            "- *'Analyze HONASA, SUVEN, PARAS, SCHNEIDER, HINDOILEXP'*\n"
+            "- *'Check NAHARSPING, CENTENKA, OMINFRAL'*\n"
             "- Paste any **Screener.in URL** or **tweets** to filter setups."
         )
         st.session_state.messages.append({"role": "assistant", "content": welcome})
@@ -701,7 +763,7 @@ with tab_chat:
 
     Rules:
     - Always include clickable Markdown source links `[Headline](url)` from `latest_news` when explaining why a stock moved.
-    - Explain the `Setup Type` (`COILED BREAKOUT`, `UPTREND MOMENTUM`, or `NEWS-REVERSAL`) and `Hold Type` (`CORE-SAFE` vs `SWING-ONLY`).
+    - Explain the `Setup Type` and `Hold Type` (`CORE-SAFE` vs `SWING-ONLY`).
     - Use conversation memory so follow-up questions about previously scanned stocks work seamlessly.
     """
 
@@ -719,7 +781,7 @@ with tab_chat:
                 st.markdown(err)
         else:
             with st.chat_message("assistant"):
-                with st.spinner("Checking live market movers, catalysts & news sources..."):
+                with st.spinner("Checking live market movers & news sources..."):
                     try:
                         client = genai.Client(api_key=gemini_key)
                         history_contents = []
@@ -728,7 +790,7 @@ with tab_chat:
                             history_contents.append(
                                 types.Content(role=role, parts=[types.Part.from_text(text=m["content"])])
                             )
-                        response = generate_agent_reply(client, history_contents, SYSTEM_PROMPT)
+                        response = generate_agent_reply(client, history_contents, SYSTEM_PROMPT, working_models)
                         reply = response.text or "Done."
                     except Exception as e:
                         reply = f"Agent encountered an error: `{e}`"
